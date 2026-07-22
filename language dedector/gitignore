@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+env/
+
+# Model artifacts (large binaries — usually tracked via Git LFS or excluded)
+*.keras
+*.h5
+bert_language_model/
+*.pkl
+
+# Data
+*.csv
+*.zip
+
+# Streamlit
+.streamlit/secrets.toml
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/

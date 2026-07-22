@@ -1,0 +1,418 @@
+# ============================================================================
+# 🌍 LANGUAGE DETECTION — DEEP LEARNING (CNN, RNN/BiLSTM, BERT)
+# Google Colab training script
+#
+# HOW TO USE:
+#   1. Open a new notebook at colab.research.google.com
+#   2. Runtime -> Change runtime type -> GPU (T4 is fine)
+#   3. Paste this whole file into one cell (or split at the "====" section
+#      breaks into separate cells) and run top to bottom.
+#   4. Upload `Language Detection.csv` when prompted in the DATA section.
+#
+# Dataset expected columns: "Text", "Language"  (17 languages, ~10.3k rows)
+# ============================================================================
+
+# ==================== 0. INSTALL / IMPORT ====================
+# transformers is not preinstalled on Colab -> install it first.
+get_ipython().system('pip -q install "transformers[tf]" --upgrade')  # noqa: F821 (Colab magic)
+
+import os
+import re
+import json
+import pickle
+import warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import tensorflow as tf
+
+from sklearn.preprocessing import LabelEncoder
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import (
+    accuracy_score, classification_report, confusion_matrix, f1_score
+)
+
+from tensorflow.keras.preprocessing.text import Tokenizer
+from tensorflow.keras.preprocessing.sequence import pad_sequences
+from tensorflow.keras.models import Sequential, Model
+from tensorflow.keras.layers import (
+    Embedding, Conv1D, GlobalMaxPooling1D, Dense, Dropout,
+    Bidirectional, LSTM, Input, Concatenate, SpatialDropout1D
+)
+from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
+from tensorflow.keras.utils import to_categorical
+
+warnings.filterwarnings("ignore")
+tf.get_logger().setLevel("ERROR")
+
+SEED = 42
+np.random.seed(SEED)
+tf.random.set_seed(SEED)
+
+gpus = tf.config.list_physical_devices("GPU")
+print(f"✅ TensorFlow {tf.__version__} | GPU available: {bool(gpus)}")
+if gpus:
+    print("   ", gpus[0])
+
+# ==================== 1. LOAD DATA ====================
+# Option A — upload manually:
+from google.colab import files  # noqa: E402
+
+CSV_PATH = "Language Detection.csv"
+if not os.path.exists(CSV_PATH):
+    print("📤 Please upload 'Language Detection.csv' (or a zip containing it)...")
+    uploaded = files.upload()
+    for fname in uploaded:
+        if fname.lower().endswith(".zip"):
+            import zipfile
+            with zipfile.ZipFile(fname) as z:
+                z.extractall(".")
+    # find the csv wherever it landed
+    for root, _, fs in os.walk("."):
+        for f in fs:
+            if f.lower() == "language detection.csv":
+                CSV_PATH = os.path.join(root, f)
+
+df = pd.read_csv(CSV_PATH)
+df = df.dropna(subset=["Text", "Language"]).drop_duplicates(subset=["Text"]).reset_index(drop=True)
+
+print(f"\n📊 Dataset: {df.shape[0]} rows, {df['Language'].nunique()} languages")
+print(df["Language"].value_counts())
+
+# ==================== 2. PREPROCESSING ====================
+
+def clean_text(text: str) -> str:
+    """Light cleaning: keep letters/diacritics/scripts intact, drop URLs/digits noise."""
+    text = str(text)
+    text = re.sub(r"http\S+|www\.\S+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+df["clean_text"] = df["Text"].apply(clean_text)
+df = df[df["clean_text"].str.len() > 0].reset_index(drop=True)
+
+label_encoder = LabelEncoder()
+df["label"] = label_encoder.fit_transform(df["Language"])
+NUM_CLASSES = len(label_encoder.classes_)
+print(f"\n🏷️ Classes ({NUM_CLASSES}): {list(label_encoder.classes_)}")
+
+# Stratified train / val / test split (70 / 15 / 15)
+train_df, temp_df = train_test_split(
+    df, test_size=0.30, random_state=SEED, stratify=df["label"]
+)
+val_df, test_df = train_test_split(
+    temp_df, test_size=0.50, random_state=SEED, stratify=temp_df["label"]
+)
+print(f"\n📈 Train: {len(train_df)} | Val: {len(val_df)} | Test: {len(test_df)}")
+
+# ==================== 3. CHARACTER-LEVEL TOKENIZATION (for CNN & RNN) ====================
+# Character-level works better than word-level here: the dataset spans 17
+# languages / multiple scripts (Latin, Cyrillic, Arabic, Tamil, Malayalam,
+# Kannada, Greek), so a word vocabulary would explode while the character
+# vocabulary stays small (~250-400 symbols) and generalizes well.
+
+MAX_LEN = 200        # ~ covers 90th percentile of text length in chars
+MAX_CHARS = 400       # vocabulary cap, script cast a wide net
+
+char_tokenizer = Tokenizer(num_words=MAX_CHARS, char_level=True, oov_token="<OOV>")
+char_tokenizer.fit_on_texts(train_df["clean_text"])
+VOCAB_SIZE = min(MAX_CHARS, len(char_tokenizer.word_index) + 1) + 1
+
+def to_padded_sequences(texts):
+    seqs = char_tokenizer.texts_to_sequences(texts)
+    return pad_sequences(seqs, maxlen=MAX_LEN, padding="post", truncating="post")
+
+X_train = to_padded_sequences(train_df["clean_text"])
+X_val = to_padded_sequences(val_df["clean_text"])
+X_test = to_padded_sequences(test_df["clean_text"])
+
+y_train = to_categorical(train_df["label"], NUM_CLASSES)
+y_val = to_categorical(val_df["label"], NUM_CLASSES)
+y_test = to_categorical(test_df["label"], NUM_CLASSES)
+
+print(f"\n🔤 Character vocabulary size: {VOCAB_SIZE}")
+print(f"   Sequence shape: {X_train.shape}")
+
+EARLY_STOP = EarlyStopping(monitor="val_loss", patience=3, restore_best_weights=True)
+REDUCE_LR = ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=2, min_lr=1e-6)
+
+results = {}  # collects test accuracy / f1 per model for the final comparison
+
+# ==================== 4. MODEL 1 — CNN (character-level) ====================
+print("\n" + "=" * 70)
+print("🏗️  BUILDING CNN MODEL")
+print("=" * 70)
+
+def build_cnn(vocab_size, num_classes, max_len=MAX_LEN, embed_dim=64):
+    inp = Input(shape=(max_len,))
+    x = Embedding(vocab_size, embed_dim, input_length=max_len)(inp)
+    x = SpatialDropout1D(0.2)(x)
+
+    # Parallel conv branches with different kernel sizes (n-gram detectors)
+    convs = []
+    for k in (3, 4, 5):
+        c = Conv1D(128, k, activation="relu", padding="same")(x)
+        c = GlobalMaxPooling1D()(c)
+        convs.append(c)
+    x = Concatenate()(convs)
+
+    x = Dense(256, activation="relu")(x)
+    x = Dropout(0.4)(x)
+    x = Dense(128, activation="relu")(x)
+    x = Dropout(0.3)(x)
+    out = Dense(num_classes, activation="softmax")(x)
+
+    model = Model(inp, out, name="CNN_LanguageDetector")
+    model.compile(optimizer="adam", loss="categorical_crossentropy", metrics=["accuracy"])
+    return model
+
+cnn_model = build_cnn(VOCAB_SIZE, NUM_CLASSES)
+cnn_model.summary()
+
+cnn_history = cnn_model.fit(
+    X_train, y_train,
+    validation_data=(X_val, y_val),
+    epochs=20,
+    batch_size=64,
+    callbacks=[EARLY_STOP, REDUCE_LR],
+    verbose=1,
+)
+
+cnn_pred = np.argmax(cnn_model.predict(X_test, verbose=0), axis=1)
+cnn_true = np.argmax(y_test, axis=1)
+results["CNN"] = {
+    "accuracy": accuracy_score(cnn_true, cnn_pred),
+    "f1": f1_score(cnn_true, cnn_pred, average="weighted"),
+}
+print(f"\n✅ CNN test accuracy: {results['CNN']['accuracy']:.4f}")
+print(classification_report(cnn_true, cnn_pred, target_names=label_encoder.classes_, zero_division=0))
+
+cnn_model.save("cnn_language_model.keras")
+
+# ==================== 5. MODEL 2 — RNN / BiLSTM (character-level) ====================
+print("\n" + "=" * 70)
+print("🏗️  BUILDING RNN (BiLSTM) MODEL")
+print("=" * 70)
+
+def build_rnn(vocab_size, num_classes, max_len=MAX_LEN, embed_dim=64):
+    model = Sequential([
+        Input(shape=(max_len,)),
+        Embedding(vocab_size, embed_dim),
+        SpatialDropout1D(0.2),
+        Bidirectional(LSTM(128, return_sequences=True)),
+        Bidirectional(LSTM(64)),
+        Dense(128, activation="relu"),
+        Dropout(0.4),
+        Dense(num_classes, activation="softmax"),
+    ], name="RNN_LanguageDetector")
+    model.compile(optimizer="adam", loss="categorical_crossentropy", metrics=["accuracy"])
+    return model
+
+rnn_model = build_rnn(VOCAB_SIZE, NUM_CLASSES)
+rnn_model.summary()
+
+rnn_history = rnn_model.fit(
+    X_train, y_train,
+    validation_data=(X_val, y_val),
+    epochs=15,
+    batch_size=64,
+    callbacks=[EARLY_STOP, REDUCE_LR],
+    verbose=1,
+)
+
+rnn_pred = np.argmax(rnn_model.predict(X_test, verbose=0), axis=1)
+results["RNN (BiLSTM)"] = {
+    "accuracy": accuracy_score(cnn_true, rnn_pred),
+    "f1": f1_score(cnn_true, rnn_pred, average="weighted"),
+}
+print(f"\n✅ RNN test accuracy: {results['RNN (BiLSTM)']['accuracy']:.4f}")
+print(classification_report(cnn_true, rnn_pred, target_names=label_encoder.classes_, zero_division=0))
+
+rnn_model.save("rnn_language_model.keras")
+
+# ==================== 6. MODEL 3 — BERT (multilingual, fine-tuned) ====================
+print("\n" + "=" * 70)
+print("🏗️  BUILDING BERT MODEL (bert-base-multilingual-cased)")
+print("=" * 70)
+# A multilingual checkpoint is required since the dataset spans 17 languages
+# and several non-Latin scripts (Arabic, Tamil, Malayalam, Kannada, Greek,
+# Russian, Hindi) that an English-only BERT would not tokenize meaningfully.
+
+from transformers import (
+    AutoTokenizer, TFAutoModelForSequenceClassification,
+)
+
+BERT_MODEL_NAME = "bert-base-multilingual-cased"
+BERT_MAX_LEN = 64  # most samples are well under this after subword tokenization
+
+bert_tokenizer = AutoTokenizer.from_pretrained(BERT_MODEL_NAME)
+
+def encode_for_bert(texts, max_len=BERT_MAX_LEN):
+    enc = bert_tokenizer(
+        list(texts),
+        truncation=True,
+        padding="max_length",
+        max_length=max_len,
+        return_tensors="tf",
+    )
+    return {"input_ids": enc["input_ids"], "attention_mask": enc["attention_mask"]}
+
+bert_train_enc = encode_for_bert(train_df["clean_text"])
+bert_val_enc = encode_for_bert(val_df["clean_text"])
+bert_test_enc = encode_for_bert(test_df["clean_text"])
+
+bert_y_train = train_df["label"].to_numpy()
+bert_y_val = val_df["label"].to_numpy()
+bert_y_test = test_df["label"].to_numpy()
+
+train_ds = tf.data.Dataset.from_tensor_slices((dict(bert_train_enc), bert_y_train)) \
+    .shuffle(2000, seed=SEED).batch(16).prefetch(tf.data.AUTOTUNE)
+val_ds = tf.data.Dataset.from_tensor_slices((dict(bert_val_enc), bert_y_val)) \
+    .batch(32).prefetch(tf.data.AUTOTUNE)
+test_ds = tf.data.Dataset.from_tensor_slices((dict(bert_test_enc), bert_y_test)) \
+    .batch(32).prefetch(tf.data.AUTOTUNE)
+
+bert_model = TFAutoModelForSequenceClassification.from_pretrained(
+    BERT_MODEL_NAME, num_labels=NUM_CLASSES
+)
+
+# Small learning rate + few epochs: standard for fine-tuning a pretrained
+# transformer on a modest-sized dataset to avoid catastrophic forgetting.
+optimizer = tf.keras.optimizers.Adam(learning_rate=2e-5)
+bert_model.compile(
+    optimizer=optimizer,
+    loss=tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True),
+    metrics=["accuracy"],
+)
+
+bert_history = bert_model.fit(
+    train_ds,
+    validation_data=val_ds,
+    epochs=3,
+    callbacks=[EarlyStopping(monitor="val_loss", patience=1, restore_best_weights=True)],
+    verbose=1,
+)
+
+bert_logits = bert_model.predict(test_ds, verbose=0).logits
+bert_pred = np.argmax(bert_logits, axis=1)
+results["BERT (multilingual)"] = {
+    "accuracy": accuracy_score(bert_y_test, bert_pred),
+    "f1": f1_score(bert_y_test, bert_pred, average="weighted"),
+}
+print(f"\n✅ BERT test accuracy: {results['BERT (multilingual)']['accuracy']:.4f}")
+print(classification_report(bert_y_test, bert_pred, target_names=label_encoder.classes_, zero_division=0))
+
+bert_model.save_pretrained("bert_language_model")
+bert_tokenizer.save_pretrained("bert_language_model")
+
+# ==================== 7. MODEL COMPARISON ====================
+print("\n" + "=" * 70)
+print("📊 MODEL COMPARISON")
+print("=" * 70)
+
+comparison_df = pd.DataFrame(results).T.sort_values("accuracy", ascending=False)
+print(comparison_df.round(4))
+
+fig, ax = plt.subplots(figsize=(8, 5))
+comparison_df[["accuracy", "f1"]].plot(kind="bar", ax=ax, color=["#6366F1", "#8B5CF6"])
+ax.set_title("Model Comparison — Language Detection")
+ax.set_ylabel("Score")
+ax.set_ylim(0, 1)
+ax.legend(["Accuracy", "Weighted F1"])
+plt.xticks(rotation=15)
+plt.tight_layout()
+plt.savefig("model_comparison.png", dpi=150)
+plt.show()
+
+# Confusion matrix for the best model
+best_model_name = comparison_df.index[0]
+best_pred = {"CNN": cnn_pred, "RNN (BiLSTM)": rnn_pred, "BERT (multilingual)": bert_pred}[best_model_name]
+best_true = bert_y_test if best_model_name == "BERT (multilingual)" else cnn_true
+
+cm = confusion_matrix(best_true, best_pred)
+plt.figure(figsize=(11, 9))
+sns.heatmap(cm, annot=True, fmt="d", cmap="Purples",
+            xticklabels=label_encoder.classes_, yticklabels=label_encoder.classes_)
+plt.title(f"Confusion Matrix — Best Model ({best_model_name})")
+plt.xlabel("Predicted")
+plt.ylabel("Actual")
+plt.xticks(rotation=45, ha="right")
+plt.tight_layout()
+plt.savefig("confusion_matrix_best_model.png", dpi=150)
+plt.show()
+
+print(f"\n🏆 Best model: {best_model_name} "
+      f"(accuracy={comparison_df.loc[best_model_name, 'accuracy']:.4f})")
+
+# ==================== 8. SAVE ARTIFACTS ====================
+print("\n💾 Saving tokenizer & label encoder...")
+
+with open("char_tokenizer.pkl", "wb") as f:
+    pickle.dump(char_tokenizer, f)
+
+with open("label_encoder.pkl", "wb") as f:
+    pickle.dump(label_encoder, f)
+
+with open("model_config.json", "w") as f:
+    json.dump({
+        "max_len_char_models": MAX_LEN,
+        "vocab_size": VOCAB_SIZE,
+        "num_classes": NUM_CLASSES,
+        "classes": label_encoder.classes_.tolist(),
+        "bert_model_name": BERT_MODEL_NAME,
+        "bert_max_len": BERT_MAX_LEN,
+        "results": {k: {m: float(v) for m, v in vals.items()} for k, vals in results.items()},
+    }, f, indent=2)
+
+print("✅ Saved: cnn_language_model.keras, rnn_language_model.keras, "
+      "bert_language_model/, char_tokenizer.pkl, label_encoder.pkl, model_config.json")
+
+# ==================== 9. DOWNLOAD (optional) ====================
+# Uncomment to download everything to your machine:
+#
+# import shutil
+# shutil.make_archive("language_detection_dl_models", "zip", ".", "cnn_language_model.keras")
+# files.download("cnn_language_model.keras")
+# files.download("rnn_language_model.keras")
+# files.download("char_tokenizer.pkl")
+# files.download("label_encoder.pkl")
+# files.download("model_config.json")
+# !zip -r bert_language_model.zip bert_language_model
+# files.download("bert_language_model.zip")
+
+# ==================== 10. QUICK INFERENCE DEMO ====================
+print("\n🧪 Quick inference demo (all 3 models):")
+
+def predict_char_model(model, text):
+    seq = to_padded_sequences([clean_text(text)])
+    probs = model.predict(seq, verbose=0)[0]
+    idx = int(np.argmax(probs))
+    return label_encoder.classes_[idx], float(probs[idx])
+
+def predict_bert(text):
+    enc = encode_for_bert([clean_text(text)])
+    logits = bert_model.predict(dict(enc), verbose=0).logits[0]
+    probs = tf.nn.softmax(logits).numpy()
+    idx = int(np.argmax(probs))
+    return label_encoder.classes_[idx], float(probs[idx])
+
+demo_texts = [
+    "Bonjour, comment allez-vous aujourd'hui ?",
+    "Hola, ¿cómo estás? Espero que tengas un buen día.",
+    "Guten Tag, wie geht es Ihnen?",
+    "नमस्ते, आप कैसे हैं?",
+]
+
+for t in demo_texts:
+    c_lang, c_conf = predict_char_model(cnn_model, t)
+    r_lang, r_conf = predict_char_model(rnn_model, t)
+    b_lang, b_conf = predict_bert(t)
+    print(f"\nText: {t}")
+    print(f"  CNN  -> {c_lang} ({c_conf:.1%})")
+    print(f"  RNN  -> {r_lang} ({r_conf:.1%})")
+    print(f"  BERT -> {b_lang} ({b_conf:.1%})")
+
+print("\n" + "=" * 70)
+print("✅ ALL MODELS TRAINED SUCCESSFULLY")
+print("=" * 70)
